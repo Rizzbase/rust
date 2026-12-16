@@ -7,9 +7,11 @@ No server. No account. No engine binary to install.
 
 ```toml
 [dependencies]
-rizzbase = "0.1"
+rizzbase = { git = "https://github.com/Rizzbase/rust" }
 serde_json = "1"
 ```
+
+crates.io release is coming. Until then, use the GitHub dependency above.
 
 ```rust
 use rizzbase::Rizzbase;
