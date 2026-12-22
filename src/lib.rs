@@ -123,6 +123,14 @@ pub struct Rizzbase {
     project: Project,
 }
 
+impl Drop for Rizzbase {
+    fn drop(&mut self) {
+        // Best effort: do not leave the passphrase sitting in freed memory.
+        let bytes = unsafe { self.passphrase.as_bytes_mut() };
+        bytes.fill(0);
+    }
+}
+
 fn now_rfc3339() -> String {
     // Seconds precision UTC without a date crate.
     let secs = SystemTime::now()
@@ -229,8 +237,9 @@ fn seal_with(
     header.extend_from_slice(&[0, 0]);
     header.extend_from_slice(salt);
     header.extend_from_slice(nonce);
-    let key = derive_key(passphrase, salt);
+    let mut key = derive_key(passphrase, salt);
     let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::try_from(key.as_slice()).expect("32 byte key"));
+    key.fill(0);
     let ciphertext = cipher
         .encrypt(
             &Nonce::from(*nonce),
@@ -269,8 +278,9 @@ fn open_envelope(envelope: &[u8], passphrase: &str) -> Result<Vec<u8>> {
     let header = &envelope[..HEADER_SIZE];
     let salt = &header[8..24];
     let nonce: [u8; 12] = header[24..36].try_into().expect("12 byte nonce");
-    let key = derive_key(passphrase, salt);
+    let mut key = derive_key(passphrase, salt);
     let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::try_from(key.as_slice()).expect("32 byte key"));
+    key.fill(0);
     cipher
         .decrypt(
             &Nonce::from(nonce),
@@ -314,11 +324,20 @@ impl Rizzbase {
     pub fn open(path: impl AsRef<Path>, passphrase: &str) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         check_path_pass(&path, passphrase)?;
-        let meta = fs::metadata(&path)?;
-        if meta.len() > MAX_FILE_SIZE {
+        // Bounded read: never trust a size checked before the read, the
+        // file could grow between metadata and read.
+        let mut raw = Vec::new();
+        {
+            use std::io::Read;
+            fs::File::open(&path)?
+                .take(MAX_FILE_SIZE + 1)
+                .read_to_end(&mut raw)?;
+        }
+        if raw.len() as u64 > MAX_FILE_SIZE {
             return Err(Error::InvalidFormat("file exceeds 64 MiB limit".into()));
         }
-        let text = fs::read_to_string(&path)?;
+        let text = String::from_utf8(raw)
+            .map_err(|_| Error::InvalidFormat("file is not valid text".into()))?;
         let envelope = decode_brainrot(&text)?;
         let plaintext = open_envelope(&envelope, passphrase)?;
         // Reject unknown top level fields and sync, per format V1.
@@ -347,6 +366,17 @@ impl Rizzbase {
         let project: Project = serde_json::from_slice(&plaintext)?;
         if project.version != 1 {
             return Err(Error::InvalidFormat("unsupported project version".into()));
+        }
+        if project.name.trim().is_empty() || project.name.len() > 256 {
+            return Err(Error::InvalidFormat("invalid project name".into()));
+        }
+        for (key, lobby) in &project.lobbies {
+            if &lobby.id != key {
+                return Err(Error::InvalidFormat("lobby id mismatch".into()));
+            }
+            if lobby.name.trim().is_empty() || lobby.name.len() > 256 {
+                return Err(Error::InvalidFormat("invalid lobby name".into()));
+            }
         }
         Ok(Self {
             path,
@@ -405,6 +435,18 @@ impl Rizzbase {
         })();
         if result.is_err() {
             let _ = fs::remove_file(&tmp);
+        } else {
+            // Make the rename itself durable, not only the file bytes.
+            #[cfg(unix)]
+            if let Some(parent) = self.path.parent() {
+                if let Ok(dir) = fs::File::open(if parent.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    parent
+                }) {
+                    let _ = dir.sync_all();
+                }
+            }
         }
         result
     }
@@ -418,7 +460,11 @@ impl Rizzbase {
         if name.trim().is_empty() || name.len() > 256 {
             return Err(Error::InvalidArgument("invalid lobby name".into()));
         }
-        let id = random_id();
+        // Never let a random id collision silently replace a lobby.
+        let mut id = random_id();
+        while self.project.lobbies.contains_key(&id) {
+            id = random_id();
+        }
         self.project.lobbies.insert(
             id.clone(),
             Lobby {
@@ -535,5 +581,26 @@ mod unit {
             open_envelope(&envelope, "format-conformance-only").unwrap(),
             plaintext
         );
+    }
+
+    #[test]
+    fn tampered_and_truncated_rejected() {
+        let salt = [1u8; 16];
+        let nonce = [2u8; 12];
+        let mut env = seal_with(b"{}", "pw", &salt, &nonce).unwrap();
+        assert!(matches!(
+            open_envelope(&env[..20], "pw"),
+            Err(Error::InvalidFormat(_))
+        ));
+        let last = env.len() - 1;
+        env[last] ^= 1;
+        assert!(matches!(
+            open_envelope(&env, "pw"),
+            Err(Error::AuthenticationFailed)
+        ));
+        assert!(matches!(
+            open_envelope(&env, "wrong"),
+            Err(Error::AuthenticationFailed)
+        ));
     }
 }
