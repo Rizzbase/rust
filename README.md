@@ -1,6 +1,6 @@
 # Rizzbase for Rust
 
-**Build without limits. Own what you build.**
+**Build your backend. Own your database.**
 
 The database that never phones home.
 
