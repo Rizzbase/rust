@@ -1,6 +1,10 @@
 # Rizzbase for Rust
 
+**Build without limits. Own what you build.**
+
 The database that never phones home.
+
+Your database. Your device. Your keys.
 
 Simple Rust SDK for Rizzbase. One encrypted `.rizz` file on your device.
 No server. No account. No engine binary to install.
